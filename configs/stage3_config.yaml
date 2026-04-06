@@ -1,0 +1,38 @@
+# Stage 3: GRPO Reinforcement Learning Optimization
+# Uses reward signals: format, response correctness, spatial similarity.
+
+model:
+  mllm_path: /mnt/data_from_server1/siqizhu4/lhy/models/Qwen3.5-9B
+  sib_hidden_dim: 4096
+  sib_n_queries: 64
+  sib_n_rounds: 4
+  sib_n_heads: 16
+  freeze_mllm: false
+  lora_rank: 64
+
+data:
+  data_path: data/spatial_qa.jsonl
+  image_dir: data/images
+  feature_dir: data/features
+
+training:
+  sib_checkpoint: output/stage2/best/sib.safetensors
+  lora_checkpoint: output/stage2/best/mllm_lora
+  output_dir: output/stage3
+  group_size: 4           # GRPO group size (G)
+  num_epochs: 1
+  batch_size: 1
+  lr: 1.0e-5
+  beta_kl: 0.05          # KL penalty coefficient
+  gradient_accumulation_steps: 16
+  save_steps: 200
+  max_new_tokens: 256
+
+rewards:
+  format_weight: 0.2
+  response_weight: 0.5
+  spatial_sim_weight: 0.3
+
+logging:
+  use_wandb: false
+  project: vlr-stage3

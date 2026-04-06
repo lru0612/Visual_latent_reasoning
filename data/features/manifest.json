@@ -1,0 +1,82 @@
+[
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0000.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0000.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0001.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0001.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0002.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0002.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0003.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0003.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0004.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0004.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0005.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0005.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0006.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0006.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0007.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0007.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0008.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0008.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0009.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0009.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0010.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0010.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0011.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0011.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0012.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0012.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0013.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0013.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0014.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0014.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0015.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0015.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0016.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0016.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0017.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0017.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0018.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0018.npz"
+  },
+  {
+    "image": "/home/luhongyu/Visual_latent_reasoning/data/images/sample_0019.png",
+    "features": "/home/luhongyu/Visual_latent_reasoning/data/features/sample_0019.npz"
+  }
+]

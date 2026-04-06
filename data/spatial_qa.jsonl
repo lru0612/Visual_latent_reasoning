@@ -1,0 +1,20 @@
+{"image": "sample_0000.png", "question": "What is the spatial relationship between the red cube and the blue sphere?", "answer": "The red cube is left the blue sphere."}
+{"image": "sample_0001.png", "question": "What is the spatial relationship between the blue sphere and the green cylinder?", "answer": "The blue sphere is right the green cylinder."}
+{"image": "sample_0002.png", "question": "What is the spatial relationship between the green cylinder and the yellow cone?", "answer": "The green cylinder is above the yellow cone."}
+{"image": "sample_0003.png", "question": "What is the spatial relationship between the yellow cone and the white box?", "answer": "The yellow cone is below the white box."}
+{"image": "sample_0004.png", "question": "What is the spatial relationship between the white box and the red cube?", "answer": "The white box is in front of the red cube."}
+{"image": "sample_0005.png", "question": "What is the spatial relationship between the red cube and the blue sphere?", "answer": "The red cube is behind the blue sphere."}
+{"image": "sample_0006.png", "question": "What is the spatial relationship between the blue sphere and the green cylinder?", "answer": "The blue sphere is left the green cylinder."}
+{"image": "sample_0007.png", "question": "What is the spatial relationship between the green cylinder and the yellow cone?", "answer": "The green cylinder is right the yellow cone."}
+{"image": "sample_0008.png", "question": "What is the spatial relationship between the yellow cone and the white box?", "answer": "The yellow cone is above the white box."}
+{"image": "sample_0009.png", "question": "What is the spatial relationship between the white box and the red cube?", "answer": "The white box is below the red cube."}
+{"image": "sample_0010.png", "question": "What is the spatial relationship between the red cube and the blue sphere?", "answer": "The red cube is in front of the blue sphere."}
+{"image": "sample_0011.png", "question": "What is the spatial relationship between the blue sphere and the green cylinder?", "answer": "The blue sphere is behind the green cylinder."}
+{"image": "sample_0012.png", "question": "What is the spatial relationship between the green cylinder and the yellow cone?", "answer": "The green cylinder is left the yellow cone."}
+{"image": "sample_0013.png", "question": "What is the spatial relationship between the yellow cone and the white box?", "answer": "The yellow cone is right the white box."}
+{"image": "sample_0014.png", "question": "What is the spatial relationship between the white box and the red cube?", "answer": "The white box is above the red cube."}
+{"image": "sample_0015.png", "question": "What is the spatial relationship between the red cube and the blue sphere?", "answer": "The red cube is below the blue sphere."}
+{"image": "sample_0016.png", "question": "What is the spatial relationship between the blue sphere and the green cylinder?", "answer": "The blue sphere is in front of the green cylinder."}
+{"image": "sample_0017.png", "question": "What is the spatial relationship between the green cylinder and the yellow cone?", "answer": "The green cylinder is behind the yellow cone."}
+{"image": "sample_0018.png", "question": "What is the spatial relationship between the yellow cone and the white box?", "answer": "The yellow cone is left the white box."}
+{"image": "sample_0019.png", "question": "What is the spatial relationship between the white box and the red cube?", "answer": "The white box is right the red cube."}

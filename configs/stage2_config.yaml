@@ -1,0 +1,46 @@
+# Stage 2: Joint Fine-tuning (SFT + Alignment Loss)
+# Trains SIB + Qwen3.5-9B LoRA with spatial reasoning QA.
+
+model:
+  mllm_path: /mnt/data_from_server1/siqizhu4/lhy/models/Qwen3.5-9B
+  sib_hidden_dim: 4096
+  sib_n_queries: 64
+  sib_n_rounds: 4
+  sib_n_heads: 16
+  sib_ff_mult: 4
+  sib_dropout: 0.0
+  sib_flow_guided: false
+  freeze_mllm: false
+  lora_rank: 64
+  lora_alpha: 16
+  lora_target_modules:
+    - q_proj
+    - v_proj
+    - k_proj
+    - o_proj
+
+data:
+  data_path: data/spatial_qa.jsonl
+  image_dir: data/images
+  feature_dir: data/features
+  feature_key: "dit_features_t0.0_l24"
+  max_length: 2048
+
+training:
+  sib_checkpoint: output/stage1/best/sib.safetensors
+  output_dir: output/stage2
+  num_epochs: 3
+  batch_size: 2
+  lr: 2.0e-5           # MLLM LoRA learning rate
+  sib_lr: 1.0e-4       # SIB learning rate
+  alpha_ce: 1.0         # weight for language-modelling loss
+  beta_align: 0.1       # weight for alignment loss
+  warmup_steps: 100
+  gradient_accumulation_steps: 8
+  save_steps: 500
+  log_steps: 10
+  max_grad_norm: 1.0
+
+logging:
+  use_wandb: false
+  project: vlr-stage2

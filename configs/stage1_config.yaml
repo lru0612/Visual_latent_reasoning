@@ -1,0 +1,35 @@
+# Stage 1: Spatial Alignment Pre-training
+# Trains only the SpatialImaginationBlock (SIB) — MLLM is frozen.
+
+model:
+  mllm_path: /mnt/data_from_server1/siqizhu4/lhy/models/Qwen3.5-9B
+  sib_hidden_dim: 4096
+  sib_n_queries: 64        # 8x8 spatial grid
+  sib_n_rounds: 4
+  sib_n_heads: 16
+  sib_ff_mult: 4
+  sib_dropout: 0.0
+  sib_flow_guided: false
+  freeze_mllm: true
+  lora_rank: 0
+
+data:
+  image_dir: data/images
+  feature_dir: data/features
+  feature_key: "dit_features_t0.0_l24"
+  max_image_size: 512
+
+training:
+  output_dir: output/stage1
+  num_epochs: 3
+  batch_size: 4
+  lr: 1.0e-4
+  warmup_steps: 100
+  gradient_accumulation_steps: 4
+  save_steps: 500
+  log_steps: 10
+  max_grad_norm: 1.0
+
+logging:
+  use_wandb: false
+  project: vlr-stage1
