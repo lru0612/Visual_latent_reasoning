@@ -69,11 +69,13 @@ class Stage1Dataset(Dataset):
         sample = self.samples[idx]
 
         image = Image.open(sample["image"]).convert("RGB")
-        h, w = image.size
-        if max(h, w) > self.max_image_size:
-            scale = self.max_image_size / max(h, w)
+        # B7 fix: PIL.Image.size returns (width, height), and resize expects
+        # (width, height) as well.
+        w, h = image.size
+        if max(w, h) > self.max_image_size:
+            scale = self.max_image_size / max(w, h)
             image = image.resize(
-                (int(h * scale), int(w * scale)), Image.LANCZOS
+                (int(w * scale), int(h * scale)), Image.LANCZOS
             )
 
         spatial_pad = "<|spatial_think_pad|>"
@@ -149,8 +151,12 @@ class Stage2Dataset(Dataset):
     def __len__(self) -> int:
         return len(self.data)
 
-    def _build_conversation(self, item: dict) -> str:
-        """Build conversation text with spatial think tokens."""
+    def _build_conversation(self, item: dict) -> tuple[str, str]:
+        """Build (prompt, response) where response is the last assistant turn.
+
+        The split lets us compute label masks deterministically by tokenizing
+        the prompt prefix and only training on the response tokens.
+        """
         spatial_block = (
             "<|spatial_think_start|>"
             + "<|spatial_think_pad|>" * self.n_queries
@@ -158,24 +164,36 @@ class Stage2Dataset(Dataset):
         )
 
         if "conversations" in item:
-            text = ""
-            for turn in item["conversations"]:
+            prompt = ""
+            response = ""
+            turns = item["conversations"]
+            last_assistant_idx = max(
+                (i for i, t in enumerate(turns)
+                 if t.get("role", t.get("from", "")) in ("assistant", "gpt")),
+                default=len(turns) - 1,
+            )
+            for i, turn in enumerate(turns):
                 role = turn.get("role", turn.get("from", "user"))
                 content = turn.get("content", turn.get("value", ""))
                 if role in ("user", "human"):
-                    text += f"<|im_start|>user\n{content}<|im_end|>\n"
+                    prompt += f"<|im_start|>user\n{content}<|im_end|>\n"
                 elif role in ("assistant", "gpt"):
                     if "<|spatial_think_start|>" not in content:
                         content = spatial_block + "\n" + content
-                    text += f"<|im_start|>assistant\n{content}<|im_end|>\n"
+                    if i == last_assistant_idx:
+                        prompt += "<|im_start|>assistant\n"
+                        response = f"{content}<|im_end|>"
+                    else:
+                        prompt += f"<|im_start|>assistant\n{content}<|im_end|>\n"
         else:
             question = item.get("question", item.get("prompt", ""))
             answer = item.get("answer", item.get("response", ""))
-            text = (
+            prompt = (
                 f"<|im_start|>user\n<|image_pad|> {question}<|im_end|>\n"
-                f"<|im_start|>assistant\n{spatial_block}\n{answer}<|im_end|>"
+                f"<|im_start|>assistant\n"
             )
-        return text
+            response = f"{spatial_block}\n{answer}<|im_end|>"
+        return prompt, response
 
     def __getitem__(self, idx: int) -> dict:
         item = self.data[idx]
@@ -187,10 +205,11 @@ class Stage2Dataset(Dataset):
             img_path = img_field
         image = Image.open(img_path).convert("RGB")
 
-        text = self._build_conversation(item)
+        prompt_text, response_text = self._build_conversation(item)
+        full_text = prompt_text + response_text
 
         inputs = self.processor(
-            text=text,
+            text=full_text,
             images=image,
             return_tensors="pt",
             padding="max_length",
@@ -202,23 +221,19 @@ class Stage2Dataset(Dataset):
             if isinstance(v, torch.Tensor) and v.ndim > 1:
                 inputs[k] = v.squeeze(0)
 
+        # B8 fix: deterministic label mask. Tokenize the prompt prefix on its
+        # own to find where the response starts; only the response tokens are
+        # trained on. Padding is also masked out.
+        prompt_ids = self.processor.tokenizer(
+            prompt_text, add_special_tokens=False, return_tensors="pt",
+        )["input_ids"][0]
+        prompt_len = int(prompt_ids.shape[0])
+
         labels = inputs["input_ids"].clone()
-        assistant_start = self.processor.tokenizer.convert_tokens_to_ids("<|im_start|>")
-        pad_token_id = self.processor.tokenizer.pad_token_id or 0
-        in_assistant = False
-        for i in range(len(labels)):
-            token = labels[i].item()
-            if token == assistant_start:
-                if i + 1 < len(labels):
-                    next_tokens = self.processor.tokenizer.decode(
-                        labels[i:i+3], skip_special_tokens=False
-                    )
-                    if "assistant" in next_tokens:
-                        in_assistant = True
-            if not in_assistant:
-                labels[i] = -100
-            if token == pad_token_id:
-                labels[i] = -100
+        labels[:prompt_len] = -100
+        pad_token_id = self.processor.tokenizer.pad_token_id
+        if pad_token_id is not None:
+            labels[inputs["input_ids"] == pad_token_id] = -100
         inputs["labels"] = labels
 
         img_stem = Path(img_path).stem

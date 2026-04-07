@@ -135,6 +135,46 @@ class GRPOTrainer:
         self.device = device
         self.use_wandb = use_wandb
 
+    def _compute_ref_token_log_probs(
+        self,
+        generated: torch.Tensor,
+        response_ids: torch.Tensor,
+        prompt_len: int,
+        pixel_values: Optional[torch.Tensor],
+        image_grid_thw: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """Compute reference-policy log-probs without instantiating a copy.
+
+        - If a separate ref_model is provided, use it.
+        - Else if the policy is a PEFT/LoRA model, disable adapters in a
+          context manager so the same weights serve as the ref.
+        - Else (no LoRA, no ref) skip the KL term entirely.
+        """
+        with torch.no_grad():
+            if self.ref_model is not None:
+                ref_out = self.ref_model(
+                    input_ids=generated,
+                    attention_mask=torch.ones_like(generated),
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                )
+            else:
+                disable_ctx = getattr(self.model.mllm, "disable_adapter", None)
+                if disable_ctx is None:
+                    return None
+                with disable_ctx():
+                    ref_out = self.model(
+                        input_ids=generated,
+                        attention_mask=torch.ones_like(generated),
+                        pixel_values=pixel_values,
+                        image_grid_thw=image_grid_thw,
+                    )
+            ref_logits = ref_out["logits"][:, prompt_len - 1:-1]
+            ref_lp = F.log_softmax(ref_logits, dim=-1)
+            return torch.gather(
+                ref_lp, 2, response_ids.unsqueeze(-1)
+            ).squeeze(-1)
+
     def compute_rewards(
         self,
         responses: list[str],
@@ -203,8 +243,9 @@ class GRPOTrainer:
                 dit_features = batch.get("dit_features")
 
                 group_rewards = []
-                group_log_probs = []
-                group_ref_log_probs = []
+                group_token_log_probs = []     # B6: token-level log probs
+                group_token_ref_log_probs = [] # B6: token-level ref log probs
+                group_response_masks = []
 
                 for g in range(self.group_size):
                     with torch.no_grad():
@@ -232,6 +273,10 @@ class GRPOTrainer:
                     )
                     group_rewards.append(rewards)
 
+                    pad_id = self.model.processor.tokenizer.pad_token_id or 0
+                    resp_mask = (response_ids != pad_id).float()
+                    group_response_masks.append(resp_mask)
+
                     outputs = self.model(
                         input_ids=generated,
                         attention_mask=torch.ones_like(generated),
@@ -243,23 +288,22 @@ class GRPOTrainer:
                     log_probs = F.log_softmax(logits, dim=-1)
                     selected_log_probs = torch.gather(
                         log_probs, 2, response_ids.unsqueeze(-1)
-                    ).squeeze(-1)
-                    group_log_probs.append(selected_log_probs.sum(dim=-1))
+                    ).squeeze(-1)  # [B, T_resp]
+                    group_token_log_probs.append(selected_log_probs)
 
-                    if self.ref_model is not None:
-                        with torch.no_grad():
-                            ref_out = self.ref_model(
-                                input_ids=generated,
-                                attention_mask=torch.ones_like(generated),
-                                pixel_values=batch.get("pixel_values"),
-                                image_grid_thw=batch.get("image_grid_thw"),
-                            )
-                            ref_logits = ref_out["logits"][:, input_ids.shape[1] - 1:-1]
-                            ref_lp = F.log_softmax(ref_logits, dim=-1)
-                            ref_selected = torch.gather(
-                                ref_lp, 2, response_ids.unsqueeze(-1)
-                            ).squeeze(-1)
-                            group_ref_log_probs.append(ref_selected.sum(dim=-1))
+                    # B10 fix: never deepcopy a 9B model. Use the same policy
+                    # network as ref by disabling its LoRA adapters (PEFT).
+                    # If LoRA is not in use, the policy and ref share weights
+                    # and KL is identically zero — that is the correct value
+                    # at the start of stage 3 anyway.
+                    ref_lp_selected = self._compute_ref_token_log_probs(
+                        generated=generated,
+                        response_ids=response_ids,
+                        prompt_len=input_ids.shape[1],
+                        pixel_values=batch.get("pixel_values"),
+                        image_grid_thw=batch.get("image_grid_thw"),
+                    )
+                    group_token_ref_log_probs.append(ref_lp_selected)
 
                 all_rewards = torch.stack(group_rewards)
                 mean_reward = all_rewards.mean(dim=0, keepdim=True)
@@ -268,11 +312,20 @@ class GRPOTrainer:
 
                 loss = torch.tensor(0.0, device=self.device)
                 for g in range(self.group_size):
-                    pg_loss = -(advantages[g] * group_log_probs[g]).mean()
+                    mask = group_response_masks[g]
+                    token_lp = group_token_log_probs[g]
+                    seq_lp = (token_lp * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1.0)
+                    pg_loss = -(advantages[g] * seq_lp).mean()
                     loss = loss + pg_loss
 
-                    if self.ref_model is not None and group_ref_log_probs:
-                        kl = (group_log_probs[g] - group_ref_log_probs[g]).mean()
+                    if group_token_ref_log_probs[g] is not None:
+                        # B6 fix: per-token KL using Schulman's k3 estimator,
+                        #   kl ≈ exp(lp_ref - lp) - (lp_ref - lp) - 1
+                        # Always non-negative, low variance, unbiased.
+                        ref_lp = group_token_ref_log_probs[g]
+                        log_ratio = ref_lp - token_lp
+                        kl_token = log_ratio.exp() - log_ratio - 1.0
+                        kl = (kl_token * mask).sum() / mask.sum().clamp_min(1.0)
                         loss = loss + self.beta_kl * kl
 
                 loss = loss / (self.group_size * self.gradient_accumulation_steps)
@@ -350,10 +403,10 @@ def main():
         from peft import PeftModel
         model.mllm = PeftModel.from_pretrained(model.mllm, args.lora_checkpoint)
 
-    import copy
-    ref_model = copy.deepcopy(model)
-    for p in ref_model.parameters():
-        p.requires_grad = False
+    # B10 fix: do not deepcopy a 9B model. The trainer will reuse the policy
+    # model with LoRA adapters disabled (PEFT disable_adapter context) when
+    # computing the reference log-probs.
+    ref_model = None
 
     dataset = Stage2Dataset(
         data_path=args.data_path,

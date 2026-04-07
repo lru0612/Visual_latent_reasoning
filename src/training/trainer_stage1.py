@@ -98,11 +98,23 @@ def train_stage1(
 
             dit_features = batch["dit_features"].to(device)
 
+            # B5 fix: run the full MLLM forward (including the vision tower)
+            # so visual tokens come from the same post-fusion distribution the
+            # MLLM actually consumes at inference time. Embedding-only lookup
+            # bypasses the ViT entirely and trains SIB on text embeddings.
             with torch.no_grad():
-                embed_layer = model.mllm.get_input_embeddings()
-                if hasattr(model.mllm, 'model') and hasattr(model.mllm.model, 'embed_tokens'):
-                    embed_layer = model.mllm.model.embed_tokens
-                inputs_embeds = embed_layer(input_ids)
+                if pixel_values is not None:
+                    mllm_out = model.mllm(
+                        input_ids=input_ids,
+                        pixel_values=pixel_values,
+                        image_grid_thw=image_grid_thw,
+                        output_hidden_states=True,
+                        return_dict=True,
+                    )
+                    inputs_embeds = mllm_out.hidden_states[0]
+                else:
+                    embed_layer = model.mllm.get_input_embeddings()
+                    inputs_embeds = embed_layer(input_ids)
 
             visual_tokens = model._extract_visual_tokens(input_ids, inputs_embeds)
 

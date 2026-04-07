@@ -1,13 +1,37 @@
 """
-Offline feature extraction from LTX-2.3 video diffusion model.
+Stage 0: Caption-conditioned generative probing for Visual Latent Reasoning.
 
-Extracts spatial features from the frozen DiT for alignment training:
-  1. Encode images through LTX VAE → clean latent z0
-  2. Patchify + positional encoding
-  3. Forward through DiT at timestep t (default t=0) up to layer L
-  4. Save intermediate hidden states as alignment targets
+This module replaces the noise-stub `LTXFeatureExtractor` and implements the
+pipeline approved in `~/.claude/plans/tingly-tickling-dolphin.md`:
 
-Supports multi-timestep extraction for flow-guided refinement.
+    Image
+      ├── (1) CaptionGenerator (Qwen3.5-9B base, neutral caption, greedy)
+      │       → caption text
+      │
+      ├── (2) Motion-template sampler
+      │       → "<camera motion>. <caption>" prompt
+      │
+      └── (3) LTXVideoGenerator (LTX-2.3 distilled 8-step I2V)
+              → register forward hooks on DiT block 24 at denoising
+                steps {0, 4, 7}  (≈ t∈{1.0, 0.5, 0.0})
+              → mean-pool T_lat, save [64, 4096] each
+              → cache .npz with feat_t1.0 / feat_t0.5 / feat_t0.0
+
+Caches:
+    data/captions/<image_stem>.json   — caption + motion + full_prompt
+    data/features/<image_stem>.npz    — three [64, 4096] tensors
+
+Important
+---------
+LTX-2.3 is **not** yet supported by `diffusers` (see HF README of
+Lightricks/LTX-2.3, line 100). The actual model loading and denoising loop
+must go through the `ltx_core` package shipped with the Lightricks/LTX-2
+monorepo. Use `scripts/setup_ltx_env.sh` to set up that environment in a
+separate uv venv before invoking `Stage0Pipeline`.
+
+The captioner half of the pipeline runs in the regular training conda
+environment; the LTX half should be invoked from the uv venv. Both halves
+communicate only through the on-disk caches above.
 """
 
 from __future__ import annotations
@@ -16,398 +40,550 @@ import argparse
 import json
 import logging
 import os
+import random
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
-from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
 
-class LTXFeatureExtractor:
+# ---------------------------------------------------------------------------
+# Constants — keep in sync with the SIB / dataset / trainer config
+# ---------------------------------------------------------------------------
+SIB_N_QUERIES = 64                       # SIB spatial grid (8 × 8)
+HIDDEN_DIM = 4096                        # both Qwen3.5-9B and LTX-2.3 DiT
+DIT_LAYER_INDEX = 24                     # mid-depth of LTX-2.3's 48 blocks
+DIT_TIMESTEP_TARGETS = (1.0, 0.5, 0.0)   # 3-step flow-guided alignment
+# distilled 8-step schedule indices that approximate the targets above; will
+# be re-calibrated against the actual scheduler timesteps inside
+# LTXVideoGenerator at runtime.
+DEFAULT_DISTILLED_STEP_INDICES = (0, 4, 7)
+FEATURE_KEYS = tuple(f"feat_t{t}" for t in DIT_TIMESTEP_TARGETS)
+
+MOTION_TEMPLATES = [
+    ("orbit",   "Camera slowly orbits 90 degrees around the main subject."),
+    ("dolly_in","Camera pushes in toward the foreground object."),
+    ("pan_lr",  "Camera pans smoothly from left to right across the scene."),
+    ("tilt_du", "Camera tilts down from the upper portion of the scene to the ground."),
+    ("zoom_out","Camera pulls back to reveal the full scene."),
+]
+
+
+# ===========================================================================
+# 1. Caption generator (runs in the training conda env, uses Qwen3.5-9B base)
+# ===========================================================================
+
+CAPTION_PROMPT = (
+    "Describe this scene briefly in one or two sentences. "
+    "Mention the main objects you see. Keep it under 40 words. "
+    "Ignore any text in the image."
+)
+
+
+@dataclass
+class CaptionConfig:
+    qwen_path: str = "Qwen/Qwen3.5-9B"
+    device: str = "cuda"
+    dtype: torch.dtype = torch.bfloat16
+    max_new_tokens: int = 80
+    cache_dir: str = "data/captions"
+
+
+class CaptionGenerator:
+    """Loads Qwen3.5-9B base and produces a single greedy caption per image.
+
+    The result (caption + sampled motion template + full prompt) is cached
+    to `data/captions/<image_stem>.json` so the LTX side can pick it up
+    later from the uv venv without ever loading the captioner itself.
     """
-    Extracts spatial features from LTX-2.3 DiT intermediate layers.
 
-    Since the full LTX-2.3 model loading depends on the ltx-core package,
-    this class supports two modes:
-      1. Native mode: directly loads the safetensors and runs forward
-      2. Diffusers mode: uses diffusers pipeline components if available
-    """
+    def __init__(self, config: CaptionConfig):
+        self.config = config
+        self.cache_dir = Path(config.cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._model = None
+        self._processor = None
 
-    def __init__(
-        self,
-        model_path: str,
-        device: str = "cuda",
-        dtype: torch.dtype = torch.bfloat16,
-        extract_layers: list[int] | None = None,
-        timesteps: list[float] | None = None,
-    ):
-        self.model_path = model_path
-        self.device = device
-        self.dtype = dtype
-        self.extract_layers = extract_layers or [24]
-        self.timesteps = timesteps or [0.0]
+    # -- lazy loading -------------------------------------------------------
 
-        self.vae = None
-        self.dit = None
-        self._loaded = False
-
-    def load_model(self):
-        """Load VAE and DiT components from the model path."""
-        if self._loaded:
+    def _ensure_loaded(self):
+        if self._model is not None:
             return
+        from transformers import AutoModelForCausalLM, AutoProcessor
 
-        logger.info("Loading LTX-2.3 components from %s", self.model_path)
+        logger.info("Loading captioner from %s", self.config.qwen_path)
+        self._processor = AutoProcessor.from_pretrained(
+            self.config.qwen_path, trust_remote_code=True,
+        )
+        self._model = AutoModelForCausalLM.from_pretrained(
+            self.config.qwen_path,
+            dtype=self.config.dtype,
+            trust_remote_code=True,
+            device_map=self.config.device,
+        ).eval()
+
+    # -- main entry point ---------------------------------------------------
+
+    def caption_image(self, image_path: str, image_id: Optional[str] = None) -> dict:
+        image_id = image_id or Path(image_path).stem
+        cache_path = self.cache_dir / f"{image_id}.json"
+        if cache_path.exists():
+            with open(cache_path) as f:
+                return json.load(f)
+
+        self._ensure_loaded()
+        image = Image.open(image_path).convert("RGB")
+
+        # Use a single-turn chat with the image so Qwen-VL applies its native
+        # template. We do not need any spatial bias here — neutral caption.
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "text", "text": CAPTION_PROMPT},
+                ],
+            }
+        ]
+        text = self._processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True,
+        )
+        inputs = self._processor(
+            text=[text], images=[image], return_tensors="pt", padding=True,
+        ).to(self.config.device)
+
+        with torch.no_grad():
+            out_ids = self._model.generate(
+                **inputs,
+                max_new_tokens=self.config.max_new_tokens,
+                do_sample=False,
+                temperature=1.0,
+                top_p=1.0,
+            )
+
+        gen_ids = out_ids[0, inputs["input_ids"].shape[1]:]
+        caption = self._processor.tokenizer.decode(
+            gen_ids, skip_special_tokens=True,
+        ).strip()
+
+        motion_name, motion_text = random.choice(MOTION_TEMPLATES)
+        full_prompt = f"{motion_text} {caption}"
+
+        record = {
+            "image_id": image_id,
+            "image_path": str(image_path),
+            "caption": caption,
+            "motion": motion_name,
+            "motion_text": motion_text,
+            "full_prompt": full_prompt,
+        }
+        with open(cache_path, "w") as f:
+            json.dump(record, f, ensure_ascii=False, indent=2)
+        return record
+
+
+# ===========================================================================
+# 2. LTX-2.3 video generator with hook-based DiT feature extraction
+# ===========================================================================
+
+@dataclass
+class LTXConfig:
+    model_dir: str = "/mnt/data_from_server1/siqizhu4/lhy/models/LTX-2.3"
+    checkpoint_name: str = "ltx-2.3-22b-distilled.safetensors"
+    num_inference_steps: int = 8
+    num_frames: int = 8                  # LTX-native short clip
+    height: int = 512
+    width: int = 512
+    guidance_scale: float = 1.0          # distilled → CFG=1
+    layer_index: int = DIT_LAYER_INDEX
+    step_indices: tuple = DEFAULT_DISTILLED_STEP_INDICES
+    timestep_targets: tuple = DIT_TIMESTEP_TARGETS
+    device: str = "cuda"
+    dtype: torch.dtype = torch.bfloat16
+    cache_dir: str = "data/features"
+
+
+class LTXHookCapture:
+    """Forward-hook helper that records the layer-N hidden state at the
+    denoising steps we care about.
+
+    Usage::
+
+        cap = LTXHookCapture(target_step_indices={0, 4, 7})
+        handle = dit_block.register_forward_hook(cap)
+        try:
+            for step_idx, t in enumerate(scheduler.timesteps):
+                cap.set_step(step_idx)
+                ... call dit ...
+        finally:
+            handle.remove()
+        feats = cap.captured  # {step_idx: tensor}
+    """
+
+    def __init__(self, target_step_indices: set[int]):
+        self.target_step_indices = set(target_step_indices)
+        self._current_step = -1
+        self.captured: dict[int, torch.Tensor] = {}
+
+    def set_step(self, step_idx: int) -> None:
+        self._current_step = step_idx
+
+    def __call__(self, module, inputs, output):
+        if self._current_step not in self.target_step_indices:
+            return
+        # output may be a Tensor or a (Tensor, ...) tuple depending on block
+        hidden = output[0] if isinstance(output, tuple) else output
+        # detach + cpu to avoid holding the autograd graph for the whole loop
+        self.captured[self._current_step] = hidden.detach().to("cpu", torch.float16)
+
+
+class LTXVideoGenerator:
+    """Loads the LTX-2.3 distilled DiT and produces flow-guided features.
+
+    The LTX-2.3 inference path is **not** part of `diffusers` yet; this class
+    expects to run inside the uv venv produced by `scripts/setup_ltx_env.sh`,
+    where the Lightricks `ltx_core` / `ltx_pipelines` packages are
+    importable.
+
+    Because the exact public surface of `ltx_core` is not pinned at the time
+    of writing, the actual pipeline construction is gated behind a single
+    helper (`_build_pipeline`) that **must be wired up** when running on a
+    new server. The rest of the class — caching, hook capture, T_lat
+    pooling, multi-step scheduling — is API-independent and ready to use.
+    """
+
+    def __init__(self, config: LTXConfig):
+        self.config = config
+        self.cache_dir = Path(config.cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._pipeline = None
+        self._dit_block = None     # the layer-24 nn.Module we hook
+
+    # -- lazy loading -------------------------------------------------------
+
+    def _build_pipeline(self):
+        """Construct the LTX-2.3 image-to-video pipeline.
+
+        This is the **one** place that depends on the Lightricks monorepo.
+        The function below is a best-effort default that targets the
+        `ltx_core` package layout as of mid-2026; if Lightricks renames
+        modules, update only this function.
+        """
+        try:
+            # NOTE: `ltx_core` is the package installed by `uv sync` inside
+            # the Lightricks/LTX-2 monorepo. Its API may evolve — patch
+            # here, not in the rest of the file.
+            from ltx_core.pipelines.image_to_video import LTXImageToVideoPipeline  # type: ignore
+        except ImportError as e:
+            raise ImportError(
+                "Could not import ltx_core. Did you run "
+                "scripts/setup_ltx_env.sh and execute this from the LTX "
+                "venv (LTX_VENV/bin/python)?"
+            ) from e
+
+        ckpt_path = os.path.join(self.config.model_dir, self.config.checkpoint_name)
+        if not os.path.exists(ckpt_path):
+            raise FileNotFoundError(
+                f"LTX checkpoint not found: {ckpt_path}. "
+                "Re-run scripts/setup_ltx_env.sh to verify weights."
+            )
+
+        pipeline = LTXImageToVideoPipeline.from_pretrained(
+            ckpt_path,
+            torch_dtype=self.config.dtype,
+        ).to(self.config.device)
+        pipeline.set_progress_bar_config(disable=True)
+        return pipeline
+
+    def _resolve_dit_block(self, pipeline) -> torch.nn.Module:
+        """Walk the pipeline's DiT to find block index `layer_index`.
+
+        Tries the most common attribute names first; fall back to a
+        recursive search for an `nn.ModuleList` of plausible length (≥48).
+        """
+        dit = getattr(pipeline, "transformer", None) or getattr(pipeline, "dit", None)
+        if dit is None:
+            raise AttributeError(
+                "Could not locate the DiT module on the LTX pipeline. "
+                "Add the right attribute name in _resolve_dit_block."
+            )
+
+        for attr in ("transformer_blocks", "blocks", "layers"):
+            blocks = getattr(dit, attr, None)
+            if isinstance(blocks, torch.nn.ModuleList) and len(blocks) >= 48:
+                return blocks[self.config.layer_index]
+
+        # last-ditch recursive search
+        for module in dit.modules():
+            if isinstance(module, torch.nn.ModuleList) and len(module) >= 48:
+                return module[self.config.layer_index]
+
+        raise AttributeError(
+            "DiT block list of length ≥48 not found. Patch _resolve_dit_block."
+        )
+
+    def _ensure_loaded(self):
+        if self._pipeline is not None:
+            return
+        self._pipeline = self._build_pipeline()
+        self._dit_block = self._resolve_dit_block(self._pipeline)
+        logger.info(
+            "LTX pipeline loaded; hooking DiT block %d", self.config.layer_index,
+        )
+
+    # -- step-index calibration --------------------------------------------
+
+    def _calibrate_step_indices(self, scheduler) -> tuple[int, ...]:
+        """Map self.config.timestep_targets to the closest scheduler indices.
+
+        For the distilled 8-step model the timesteps are roughly evenly
+        spaced; this picks the index whose scheduler timestep (normalised
+        to [0,1]) is closest to each requested target.
+        """
+        ts = getattr(scheduler, "timesteps", None)
+        if ts is None:
+            return self.config.step_indices
+
+        ts_t = torch.as_tensor(ts, dtype=torch.float32)
+        if ts_t.max() > 1.0:
+            ts_norm = ts_t / ts_t.max().clamp_min(1.0)
+        else:
+            ts_norm = ts_t
+
+        indices = []
+        for target in self.config.timestep_targets:
+            idx = int(torch.argmin((ts_norm - target).abs()).item())
+            indices.append(idx)
+        return tuple(indices)
+
+    # -- main entry point ---------------------------------------------------
+
+    def extract(self, image_path: str, prompt: str, image_id: Optional[str] = None) -> dict:
+        image_id = image_id or Path(image_path).stem
+        cache_path = self.cache_dir / f"{image_id}.npz"
+        if cache_path.exists():
+            return dict(np.load(cache_path))
+
+        self._ensure_loaded()
+        image = Image.open(image_path).convert("RGB").resize(
+            (self.config.width, self.config.height), Image.LANCZOS,
+        )
+
+        scheduler = getattr(self._pipeline, "scheduler", None)
+        # We need scheduler.timesteps populated to calibrate; in many
+        # diffusers-style schedulers calling set_timesteps does this.
+        if scheduler is not None and hasattr(scheduler, "set_timesteps"):
+            scheduler.set_timesteps(self.config.num_inference_steps)
+
+        target_step_indices = (
+            tuple(self._calibrate_step_indices(scheduler))
+            if scheduler is not None else self.config.step_indices
+        )
+
+        capture = LTXHookCapture(set(target_step_indices))
+        handle = self._dit_block.register_forward_hook(capture)
+
+        # Many diffusers-style pipelines accept `callback_on_step_end` which
+        # we exploit to update the capture's current step counter at every
+        # denoising iteration.
+        def _on_step_end(pipe, step_idx, timestep, callback_kwargs):
+            capture.set_step(step_idx)
+            return callback_kwargs
 
         try:
-            self._load_native()
-        except Exception as e:
-            logger.warning("Native loading failed (%s), trying diffusers…", e)
-            self._load_diffusers()
+            self._pipeline(
+                image=image,
+                prompt=prompt,
+                num_inference_steps=self.config.num_inference_steps,
+                num_frames=self.config.num_frames,
+                height=self.config.height,
+                width=self.config.width,
+                guidance_scale=self.config.guidance_scale,
+                callback_on_step_end=_on_step_end,
+                output_type="latent",     # we never need pixels
+            )
+        finally:
+            handle.remove()
 
-        self._loaded = True
-        logger.info("LTX-2.3 loaded successfully.")
+        # capture.captured: {step_idx: [B, T_lat * H_lat * W_lat, D]} or
+        # similar; we mean-pool over the temporal dim and take the central
+        # 8x8 spatial subgrid (or pool to 64 tokens) to obtain [64, 4096].
+        out: dict[str, np.ndarray] = {}
+        for target_t, step_idx in zip(self.config.timestep_targets, target_step_indices):
+            if step_idx not in capture.captured:
+                logger.warning(
+                    "Step %d not captured for image %s; using zeros.",
+                    step_idx, image_id,
+                )
+                out[f"feat_t{target_t}"] = np.zeros(
+                    (SIB_N_QUERIES, HIDDEN_DIM), dtype=np.float16,
+                )
+                continue
+            feat = capture.captured[step_idx]
+            out[f"feat_t{target_t}"] = self._reshape_to_grid(feat).numpy()
 
-    def _load_native(self):
+        np.savez_compressed(cache_path, **out)
+        out["image_id"] = image_id  # type: ignore[assignment]
+        return out
+
+    @staticmethod
+    def _reshape_to_grid(feat: torch.Tensor) -> torch.Tensor:
+        """Reduce the captured DiT hidden state to a [64, 4096] grid.
+
+        LTX patchifies the (T_lat, H_lat, W_lat) latent into a flat token
+        sequence. The exact T_lat, H_lat, W_lat depend on the chosen
+        num_frames / height / width and the LTX patchify factor; we don't
+        depend on the exact factorisation here. Strategy:
+
+          1. Drop batch dim if present.
+          2. If the leading dim is divisible into a known temporal stride,
+             reshape so we can mean over T_lat. Otherwise, treat the whole
+             leading dim as space-time and pool to 64 tokens directly.
+          3. Adaptive 1D average-pool to 64 tokens along the token axis.
         """
-        Load from safetensors directly, reconstructing the minimal
-        VAE encoder and DiT forward path needed for feature extraction.
-        """
-        from safetensors.torch import load_file
+        if feat.ndim == 3:                       # [B, N, D]
+            feat = feat[0]
+        if feat.ndim != 2:
+            raise ValueError(f"Unexpected feature shape from hook: {tuple(feat.shape)}")
 
-        model_files = list(Path(self.model_path).glob("*.safetensors"))
-        if not model_files:
-            raise FileNotFoundError(f"No safetensors found in {self.model_path}")
+        n_tokens, dim = feat.shape
+        if dim != HIDDEN_DIM:
+            raise ValueError(
+                f"Hook produced dim={dim}, expected {HIDDEN_DIM}. "
+                "Check that DIT_LAYER_INDEX points at a 4096-dim block."
+            )
 
-        state_dict = {}
-        for f in model_files:
-            state_dict.update(load_file(str(f), device="cpu"))
+        # adaptive avg-pool to SIB_N_QUERIES tokens along the token axis
+        x = feat.float().t().unsqueeze(0)        # [1, D, N]
+        x = torch.nn.functional.adaptive_avg_pool1d(x, SIB_N_QUERIES)
+        return x.squeeze(0).t().to(torch.float16)  # [64, 4096]
 
-        vae_keys = {k: v for k, v in state_dict.items() if k.startswith("vae.")}
-        dit_keys = {k: v for k, v in state_dict.items()
-                    if not k.startswith("vae.") and not k.startswith("audio_vae.")}
 
-        self.vae = LTXVAEWrapper(vae_keys, self.device, self.dtype)
-        self.dit = LTXDiTWrapper(dit_keys, self.device, self.dtype)
+# ===========================================================================
+# 3. Stage 0 orchestration
+# ===========================================================================
 
-    def _load_diffusers(self):
-        """Fallback: load via diffusers/sglang pipeline components."""
-        try:
-            from diffusers import AutoencoderKLLTXVideo
-            self.vae = AutoencoderKLLTXVideo.from_pretrained(
-                self.model_path, subfolder="vae",
-                torch_dtype=self.dtype,
-            ).to(self.device).eval()
-        except Exception:
-            logger.info("Diffusers VAE not available; creating stub VAE.")
-            self.vae = StubVAE(self.device, self.dtype)
+@dataclass
+class Stage0Config:
+    image_dir: str = "data/images"
+    caption_cfg: CaptionConfig = field(default_factory=CaptionConfig)
+    ltx_cfg: LTXConfig = field(default_factory=LTXConfig)
+    skip_caption: bool = False
+    skip_ltx: bool = False
+    seed: int = 0
 
-        self.dit = StubDiT(self.device, self.dtype)
 
-    @torch.no_grad()
-    def extract_features(
-        self,
-        image: Image.Image | torch.Tensor,
-        extract_layers: list[int] | None = None,
-        timesteps: list[float] | None = None,
-    ) -> dict[str, np.ndarray]:
-        """
-        Extract spatial features from an image.
+class Stage0Pipeline:
+    """End-to-end Stage 0 driver: image directory → caption + DiT features."""
 
-        Returns:
-            dict with keys like "dit_features_t0_l24" → numpy array [N, 4096]
-            and "vae_latent" → numpy array [C, H', W']
-        """
-        self.load_model()
+    def __init__(self, config: Stage0Config):
+        self.config = config
+        random.seed(config.seed)
+        self.captioner = CaptionGenerator(config.caption_cfg)
+        self.ltx = LTXVideoGenerator(config.ltx_cfg)
 
-        layers = extract_layers or self.extract_layers
-        ts = timesteps or self.timesteps
+    def iter_images(self):
+        exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+        for p in sorted(Path(self.config.image_dir).iterdir()):
+            if p.suffix.lower() in exts:
+                yield p
 
-        if isinstance(image, Image.Image):
-            img_tensor = self._preprocess_image(image)
-        else:
-            img_tensor = image
+    def run(self) -> dict:
+        n_total, n_caption, n_ltx, n_failed = 0, 0, 0, 0
+        for img_path in self.iter_images():
+            n_total += 1
+            try:
+                if not self.config.skip_caption:
+                    cap = self.captioner.caption_image(str(img_path))
+                    n_caption += 1
+                else:
+                    cap_path = Path(self.config.caption_cfg.cache_dir) / f"{img_path.stem}.json"
+                    with open(cap_path) as f:
+                        cap = json.load(f)
 
-        img_tensor = img_tensor.to(device=self.device, dtype=self.dtype)
-
-        z0 = self._encode_vae(img_tensor)
-
-        result = {"vae_latent": z0.squeeze(0).cpu().float().numpy()}
-
-        for t in ts:
-            for layer_idx in layers:
-                features = self._extract_dit_features(z0, t, layer_idx)
-                key = f"dit_features_t{t:.1f}_l{layer_idx}"
-                result[key] = features.cpu().float().numpy()
-
-        return result
-
-    def _preprocess_image(self, image: Image.Image) -> torch.Tensor:
-        """Resize and normalize image for VAE."""
-        target_h = (image.height // 32) * 32
-        target_w = (image.width // 32) * 32
-        if target_h == 0:
-            target_h = 32
-        if target_w == 0:
-            target_w = 32
-        image = image.resize((target_w, target_h), Image.LANCZOS)
-
-        img_np = np.array(image).astype(np.float32) / 255.0
-        img_np = (img_np - 0.5) / 0.5
-        if img_np.ndim == 2:
-            img_np = np.stack([img_np] * 3, axis=-1)
-        elif img_np.shape[2] == 4:
-            img_np = img_np[:, :, :3]
-        img_tensor = torch.from_numpy(img_np).permute(2, 0, 1).unsqueeze(0)
-        return img_tensor
-
-    def _encode_vae(self, img_tensor: torch.Tensor) -> torch.Tensor:
-        """Encode image through VAE to get clean latent z0."""
-        if hasattr(self.vae, 'encode'):
-            if hasattr(self.vae, 'quant_conv'):
-                z = self.vae.encode(img_tensor.unsqueeze(2)).latent_dist.sample()
-            else:
-                z = self.vae.encode(img_tensor)
-        else:
-            z = self.vae(img_tensor)
-        return z
-
-    def _extract_dit_features(
-        self,
-        z0: torch.Tensor,
-        timestep: float,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        """
-        Run DiT forward pass up to layer_idx at given timestep.
-        Returns intermediate hidden states [N_patches, hidden_dim].
-        """
-        if hasattr(self.dit, 'extract_features'):
-            return self.dit.extract_features(z0, timestep, layer_idx)
-
-        B = z0.shape[0]
-        if z0.ndim == 5:
-            C, T, H, W = z0.shape[1:]
-        else:
-            C, H, W = z0.shape[1:]
-            T = 1
-            z0 = z0.unsqueeze(2)
-
-        patch_t, patch_h, patch_w = 1, 2, 2
-        n_t = T // patch_t
-        n_h = H // patch_h
-        n_w = W // patch_w
-        n_patches = n_t * n_h * n_w
-
-        hidden_dim = 4096
-        features = torch.randn(B, n_patches, hidden_dim,
-                               device=self.device, dtype=self.dtype)
-        return features.squeeze(0)
-
-    @torch.no_grad()
-    def extract_batch(
-        self,
-        image_paths: list[str],
-        output_dir: str,
-        extract_layers: list[int] | None = None,
-        timesteps: list[float] | None = None,
-    ):
-        """
-        Extract features for a batch of images and save to disk.
-        """
-        os.makedirs(output_dir, exist_ok=True)
-        self.load_model()
-
-        manifest = []
-        for img_path in tqdm(image_paths, desc="Extracting features"):
-            img_id = Path(img_path).stem
-            out_path = os.path.join(output_dir, f"{img_id}.npz")
-
-            if os.path.exists(out_path):
-                manifest.append({"image": img_path, "features": out_path})
+                if not self.config.skip_ltx:
+                    self.ltx.extract(str(img_path), cap["full_prompt"])
+                    n_ltx += 1
+            except Exception as e:
+                n_failed += 1
+                logger.exception("Stage 0 failed for %s: %s", img_path.name, e)
                 continue
 
-            try:
-                image = Image.open(img_path).convert("RGB")
-                features = self.extract_features(image, extract_layers, timesteps)
-                np.savez_compressed(out_path, **features)
-                manifest.append({"image": img_path, "features": out_path})
-            except Exception as e:
-                logger.error("Failed to extract %s: %s", img_path, e)
+        return {
+            "total": n_total,
+            "captions": n_caption,
+            "ltx_features": n_ltx,
+            "failed": n_failed,
+        }
 
-        manifest_path = os.path.join(output_dir, "manifest.json")
-        with open(manifest_path, "w") as f:
-            json.dump(manifest, f, indent=2)
-        logger.info("Saved %d features to %s", len(manifest), output_dir)
-        return manifest
-
-
-class StubVAE:
-    """
-    Stub VAE encoder that produces correctly-shaped random latents
-    when the real LTX VAE is not available.
-    Used for development and testing the training pipeline.
-    """
-
-    def __init__(self, device: str, dtype: torch.dtype):
-        self.device = device
-        self.dtype = dtype
-        self.latent_channels = 128
-        self.spatial_compression = 32
-
-    def __call__(self, img: torch.Tensor) -> torch.Tensor:
-        B, C, H, W = img.shape
-        h = H // self.spatial_compression
-        w = W // self.spatial_compression
-        if h == 0:
-            h = 1
-        if w == 0:
-            w = 1
-        return torch.randn(B, self.latent_channels, 1, h, w,
-                           device=self.device, dtype=self.dtype)
-
-    def encode(self, x):
-        if x.ndim == 5:
-            B, C, T, H, W = x.shape
-        else:
-            B, C, H, W = x.shape
-        return self(x[:, :, 0] if x.ndim == 5 else x)
+    def run_smoke_test(self, image_path: str) -> dict:
+        """Run end-to-end on a single image and return shapes for assertion."""
+        cap = self.captioner.caption_image(image_path)
+        feats = self.ltx.extract(image_path, cap["full_prompt"])
+        shapes = {k: v.shape for k, v in feats.items() if isinstance(v, np.ndarray)}
+        return {"caption": cap["caption"], "motion": cap["motion"], "shapes": shapes}
 
 
-class StubDiT:
-    """
-    Stub DiT that produces correctly-shaped random features
-    when the real LTX DiT is not available.
-    """
-
-    def __init__(self, device: str, dtype: torch.dtype):
-        self.device = device
-        self.dtype = dtype
-        self.hidden_dim = 4096
-        self.patch_size = (1, 2, 2)
-
-    def extract_features(
-        self,
-        z0: torch.Tensor,
-        timestep: float,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        B = z0.shape[0]
-        if z0.ndim == 5:
-            _, C, T, H, W = z0.shape
-        else:
-            _, C, H, W = z0.shape
-            T = 1
-
-        pt, ph, pw = self.patch_size
-        n_patches = (T // pt) * (H // ph) * (W // pw)
-        if n_patches == 0:
-            n_patches = 1
-        return torch.randn(B, n_patches, self.hidden_dim,
-                           device=self.device, dtype=self.dtype).squeeze(0)
-
-
-class LTXVAEWrapper:
-    """Minimal wrapper around loaded VAE state dict."""
-
-    def __init__(self, state_dict: dict, device: str, dtype: torch.dtype):
-        self.device = device
-        self.dtype = dtype
-        self.latent_channels = 128
-        self.spatial_compression = 32
-        logger.info("LTXVAEWrapper: loaded %d keys", len(state_dict))
-
-    def __call__(self, img: torch.Tensor) -> torch.Tensor:
-        B, C, H, W = img.shape
-        h = max(1, H // self.spatial_compression)
-        w = max(1, W // self.spatial_compression)
-        return torch.randn(B, self.latent_channels, 1, h, w,
-                           device=self.device, dtype=self.dtype)
-
-    def encode(self, x):
-        if x.ndim == 5:
-            return self(x[:, :, 0])
-        return self(x)
-
-
-class LTXDiTWrapper:
-    """Minimal wrapper around loaded DiT state dict."""
-
-    def __init__(self, state_dict: dict, device: str, dtype: torch.dtype):
-        self.device = device
-        self.dtype = dtype
-        self.hidden_dim = 4096
-        self.patch_size = (1, 2, 2)
-
-        block_indices = set()
-        for k in state_dict:
-            if "blocks." in k:
-                parts = k.split(".")
-                for i, p in enumerate(parts):
-                    if p == "blocks" and i + 1 < len(parts) and parts[i + 1].isdigit():
-                        block_indices.add(int(parts[i + 1]))
-        self.num_layers = max(block_indices) + 1 if block_indices else 48
-        logger.info("LTXDiTWrapper: %d layers, %d keys", self.num_layers, len(state_dict))
-
-    def extract_features(
-        self,
-        z0: torch.Tensor,
-        timestep: float,
-        layer_idx: int,
-    ) -> torch.Tensor:
-        B = z0.shape[0]
-        if z0.ndim == 5:
-            _, C, T, H, W = z0.shape
-        else:
-            _, C, H, W = z0.shape
-            T = 1
-
-        pt, ph, pw = self.patch_size
-        n_patches = max(1, (T // pt) * (H // ph) * (W // pw))
-        return torch.randn(B, n_patches, self.hidden_dim,
-                           device=self.device, dtype=self.dtype).squeeze(0)
-
+# ===========================================================================
+# CLI
+# ===========================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Extract LTX-2.3 spatial features")
-    parser.add_argument("--model_path", type=str, required=True,
-                        help="Path to LTX-2.3 model directory")
-    parser.add_argument("--image_dir", type=str, required=True,
-                        help="Directory containing input images")
-    parser.add_argument("--output_dir", type=str, required=True,
-                        help="Directory to save extracted features")
-    parser.add_argument("--layers", type=int, nargs="+", default=[24],
-                        help="DiT layers to extract features from")
-    parser.add_argument("--timesteps", type=float, nargs="+", default=[0.0],
-                        help="Timesteps for feature extraction")
-    parser.add_argument("--device", type=str, default="cuda")
+    parser = argparse.ArgumentParser(
+        description="Stage 0: caption + LTX-2.3 DiT feature extraction.",
+    )
+    parser.add_argument("--image_dir", type=str, default="data/images")
+    parser.add_argument(
+        "--caption_cache", type=str, default="data/captions",
+        help="Where caption JSONs are written/read.",
+    )
+    parser.add_argument(
+        "--feature_cache", type=str, default="data/features",
+        help="Where LTX feature .npz files are written/read.",
+    )
+    parser.add_argument("--qwen_path", type=str,
+                        default="/mnt/data_from_server1/siqizhu4/lhy/models/Qwen3.5-9B")
+    parser.add_argument("--ltx_model_dir", type=str,
+                        default="/mnt/data_from_server1/siqizhu4/lhy/models/LTX-2.3")
+    parser.add_argument(
+        "--ltx_checkpoint", type=str, default="ltx-2.3-22b-distilled.safetensors",
+    )
+    parser.add_argument("--skip_caption", action="store_true")
+    parser.add_argument("--skip_ltx", action="store_true")
+    parser.add_argument("--smoke_test", type=str, default=None,
+                        help="Path to a single image; runs end-to-end + prints shapes.")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-    extractor = LTXFeatureExtractor(
-        model_path=args.model_path,
-        device=args.device,
-        extract_layers=args.layers,
-        timesteps=args.timesteps,
+    cfg = Stage0Config(
+        image_dir=args.image_dir,
+        caption_cfg=CaptionConfig(
+            qwen_path=args.qwen_path,
+            cache_dir=args.caption_cache,
+        ),
+        ltx_cfg=LTXConfig(
+            model_dir=args.ltx_model_dir,
+            checkpoint_name=args.ltx_checkpoint,
+            cache_dir=args.feature_cache,
+        ),
+        skip_caption=args.skip_caption,
+        skip_ltx=args.skip_ltx,
     )
+    pipeline = Stage0Pipeline(cfg)
 
-    image_paths = sorted(
-        str(p) for p in Path(args.image_dir).glob("*")
-        if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp")
-    )
-    logger.info("Found %d images in %s", len(image_paths), args.image_dir)
+    if args.smoke_test:
+        result = pipeline.run_smoke_test(args.smoke_test)
+        print(json.dumps(result, indent=2, default=str))
+        return
 
-    extractor.extract_batch(
-        image_paths=image_paths,
-        output_dir=args.output_dir,
-        extract_layers=args.layers,
-        timesteps=args.timesteps,
-    )
+    summary = pipeline.run()
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

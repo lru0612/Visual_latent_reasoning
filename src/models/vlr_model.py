@@ -96,9 +96,22 @@ class VLRModel(nn.Module):
     def _register_special_tokens(self):
         tokenizer = self.processor.tokenizer
         new_tokens = [SPATIAL_THINK_START, SPATIAL_THINK_END, SPATIAL_THINK_PAD]
+        old_size = len(tokenizer)
         num_added = tokenizer.add_tokens(new_tokens, special_tokens=True)
         if num_added > 0:
             self.mllm.resize_token_embeddings(len(tokenizer))
+            # B11: initialize new token rows from the mean of existing embeddings
+            # so they start in-distribution rather than at default random values.
+            embed = self.mllm.get_input_embeddings()
+            with torch.no_grad():
+                mean_vec = embed.weight[:old_size].mean(dim=0)
+                for i in range(old_size, old_size + num_added):
+                    embed.weight[i].copy_(mean_vec)
+                out_embed = self.mllm.get_output_embeddings()
+                if out_embed is not None and out_embed.weight is not embed.weight:
+                    out_mean = out_embed.weight[:old_size].mean(dim=0)
+                    for i in range(old_size, old_size + num_added):
+                        out_embed.weight[i].copy_(out_mean)
         self.spatial_start_id = tokenizer.convert_tokens_to_ids(SPATIAL_THINK_START)
         self.spatial_end_id = tokenizer.convert_tokens_to_ids(SPATIAL_THINK_END)
         self.spatial_pad_id = tokenizer.convert_tokens_to_ids(SPATIAL_THINK_PAD)
@@ -202,14 +215,13 @@ class VLRModel(nn.Module):
 
         Returns dict with "loss", "logits", "align_loss", etc.
         """
-        embed_layer = self.mllm.get_input_embeddings()
-        if hasattr(self.mllm, 'model') and hasattr(self.mllm.model, 'embed_tokens'):
-            embed_layer = self.mllm.model.embed_tokens
-        elif hasattr(self.mllm, 'base_model'):
-            embed_layer = self.mllm.base_model.model.model.embed_tokens
-
-        inputs_embeds = embed_layer(input_ids)
-
+        # B2 fix: use a single MLLM forward when pixel_values is present, and
+        # take hidden_states[0] (which for Qwen-VL is the post-vision-fusion
+        # embedding — vision tower outputs are scattered into image_pad
+        # positions before the first transformer layer).
+        # NOTE: a second forward is still required below to inject SIB tokens.
+        # That double forward will be eliminated in Phase 3 by the Flamingo
+        # cross-attention reader, which removes the inject-at-embeds path.
         if pixel_values is not None:
             mllm_out_embed = self.mllm(
                 input_ids=input_ids,
@@ -221,6 +233,9 @@ class VLRModel(nn.Module):
                    if k in ("video_grid_thw", "second_per_grid_ts")},
             )
             inputs_embeds = mllm_out_embed.hidden_states[0]
+        else:
+            embed_layer = self.mllm.get_input_embeddings()
+            inputs_embeds = embed_layer(input_ids)
 
         visual_tokens = self._extract_visual_tokens(input_ids, inputs_embeds)
 
@@ -292,6 +307,37 @@ class VLRModel(nn.Module):
 
         return inputs
 
+    @staticmethod
+    def _sample_next_token(
+        logits: torch.Tensor,
+        do_sample: bool,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+    ) -> torch.Tensor:
+        """B3 fix: sampling support for GRPO rollouts.
+
+        logits: [B, vocab]. Returns [B, 1] token ids.
+        """
+        if not do_sample:
+            return logits.argmax(dim=-1, keepdim=True)
+        if temperature is not None and temperature > 0 and temperature != 1.0:
+            logits = logits / temperature
+        if top_k and top_k > 0:
+            kth_vals = torch.topk(logits, top_k, dim=-1).values[..., -1, None]
+            logits = torch.where(logits < kth_vals, torch.full_like(logits, float("-inf")), logits)
+        if top_p and 0.0 < top_p < 1.0:
+            sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
+            sorted_probs = torch.softmax(sorted_logits, dim=-1)
+            cum_probs = sorted_probs.cumsum(dim=-1)
+            mask = cum_probs - sorted_probs > top_p
+            sorted_logits = sorted_logits.masked_fill(mask, float("-inf"))
+            logits = torch.full_like(logits, float("-inf")).scatter(
+                -1, sorted_idx, sorted_logits
+            )
+        probs = torch.softmax(logits, dim=-1)
+        return torch.multinomial(probs, num_samples=1)
+
     @torch.no_grad()
     def generate(
         self,
@@ -299,6 +345,10 @@ class VLRModel(nn.Module):
         pixel_values: Optional[torch.Tensor] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
         max_new_tokens: int = 512,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
         **generate_kwargs,
     ) -> torch.Tensor:
         """
@@ -352,7 +402,9 @@ class VLRModel(nn.Module):
 
             past_key_values = out.past_key_values
             next_logits = out.logits[:, -1, :]
-            next_token_ids = next_logits.argmax(dim=-1, keepdim=True)
+            next_token_ids = self._sample_next_token(
+                next_logits, do_sample, temperature, top_p, top_k,
+            )
 
             if next_token_ids.item() == self.spatial_start_id and not spatial_done:
                 generated = torch.cat([generated, next_token_ids], dim=-1)
@@ -389,7 +441,9 @@ class VLRModel(nn.Module):
                 spatial_done = True
 
                 next_logits = end_out.logits[:, -1, :]
-                next_token_ids = next_logits.argmax(dim=-1, keepdim=True)
+                next_token_ids = self._sample_next_token(
+                    next_logits, do_sample, temperature, top_p, top_k,
+                )
 
             generated = torch.cat([generated, next_token_ids], dim=-1)
 
