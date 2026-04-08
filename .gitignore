@@ -1,1 +1,4 @@
 tracker/
+outputs/
+__pycache__/
+
